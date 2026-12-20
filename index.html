@@ -411,6 +411,133 @@ input[type="password"] {
   word-break: break-word;
 }
 
+/* Markdown elements rendered inside an assistant message's .message-text. */
+.message-text p { margin: 0 0 var(--space-3); }
+.message-text p:last-child { margin-bottom: 0; }
+.message-text h1, .message-text h2, .message-text h3 {
+  margin: var(--space-4) 0 var(--space-2);
+  line-height: 1.3;
+}
+.message-text h1:first-child, .message-text h2:first-child, .message-text h3:first-child { margin-top: 0; }
+.message-text h1 { font-size: 18px; }
+.message-text h2 { font-size: 16px; }
+.message-text h3 { font-size: 14px; }
+.message-text ul, .message-text ol { margin: 0 0 var(--space-3); padding-left: 1.3em; }
+.message-text li { margin-bottom: 4px; }
+.message-text code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  background: var(--surface-3);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.code-block {
+  margin: var(--space-2) 0 var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.code-block-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 10px;
+  background: var(--surface-3);
+  font-size: 11px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+}
+
+.code-copy-btn {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-decoration: underline;
+  padding: 0;
+}
+
+.code-copy-btn:hover { color: var(--text); }
+
+.code-block pre {
+  margin: 0;
+  padding: var(--space-3);
+  overflow-x: auto;
+}
+
+.code-block code {
+  background: none;
+  padding: 0;
+  font-size: 12px;
+}
+
+/* The collapsible "Thinking…" panel streamed reasoning goes into. */
+.thinking-panel {
+  margin-bottom: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-3);
+}
+
+.thinking-panel summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.thinking-text {
+  padding: 0 10px 10px;
+  font-size: 12px;
+  color: var(--text-faint);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Web-search status line and the numbered source cards shown once a
+   reply used the browser_search tool. */
+.search-status {
+  margin-bottom: var(--space-3);
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.source-cards:not(:empty) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: var(--space-3);
+}
+
+.source-card {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-muted);
+  text-decoration: none;
+}
+
+.source-card:hover { border-color: var(--border-strong); color: var(--text); }
+
+.source-index {
+  font-family: var(--font-mono);
+  color: var(--accent-strong);
+  flex: 0 0 auto;
+}
+
+.source-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .message-meta {
   margin-top: var(--space-2);
   font-size: 11px;
@@ -1213,7 +1340,7 @@ renderPromptAnalysis(analyzePrompt(promptInput.value));
 // both user and assistant messages; "meta" is the small line under an
 // assistant reply (model, temperature, max tokens).
 // ============================================================================
-function appendMessage(role, text, meta, stopReasonText) {
+function appendMessage(role, text) {
   chatEmptyState.style.display = 'none';
 
   const row = document.createElement('div');
@@ -1227,40 +1354,9 @@ function appendMessage(role, text, meta, stopReasonText) {
   textEl.textContent = text;
   bubble.appendChild(textEl);
 
-  if (role === 'assistant') {
-    const metaEl = document.createElement('div');
-    metaEl.className = 'message-meta';
-
-    if (stopReasonText) {
-      const badge = document.createElement('span');
-      badge.className = 'stop-reason-badge';
-      badge.textContent = stopReasonText;
-      metaEl.appendChild(badge);
-    }
-
-    const metaText = document.createElement('span');
-    metaText.textContent = meta || '';
-    metaEl.appendChild(metaText);
-
-    const copyBtn = document.createElement('button');
-    copyBtn.className = 'message-copy-btn';
-    copyBtn.type = 'button';
-    copyBtn.textContent = 'Copy';
-    copyBtn.addEventListener('click', () => {
-      navigator.clipboard.writeText(text).then(() => {
-        copyBtn.textContent = 'Copied';
-        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
-      });
-    });
-    metaEl.appendChild(copyBtn);
-
-    bubble.appendChild(metaEl);
-  }
-
   row.appendChild(bubble);
   chatMessages.appendChild(row);
   chatMessages.scrollTop = chatMessages.scrollHeight;
-  return bubble;
 }
 
 // WHAT THIS DOES: renders a request failure as its own bubble — a plain-
@@ -1293,17 +1389,17 @@ function appendErrorMessage(plainText, rawText) {
 }
 
 // ============================================================================
-// WHAT THIS DOES: Stage 3 state — the running conversation sent to the API
-// on every turn, the endpoint URL, and a flag that stops a second request
-// from starting (by keyboard shortcut) while one is already in flight.
+// WHAT THIS DOES: shared state for the request/response cycle — the
+// running conversation, the endpoint, whether a request is currently in
+// flight, and the AbortController behind the Stop button.
 // ============================================================================
 const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
 let conversationMessages = [];
 let requestInFlight = false;
+let currentAbortController = null;
 
 // WHAT THIS DOES: reads every control in the left column into one plain
-// request-body object. "stream" is passed in by the caller, since Stage 3
-// only ever sends false — Stage 4 adds true.
+// request-body object.
 function buildRequestBody(stream) {
   const body = {
     model: modelSelectEl.value,
@@ -1312,6 +1408,10 @@ function buildRequestBody(stream) {
     max_completion_tokens: parseInt(maxTokensSlider.value, 10),
     stream: stream,
   };
+
+  // Asking for streamed usage means one extra chunk arrives right before
+  // [DONE], carrying the real token counts for this request.
+  if (stream) body.stream_options = { include_usage: true };
 
   // Groq accepts at most 4 stop sequences; silently keep only the first 4
   // rather than letting the API reject the whole request over it.
@@ -1333,15 +1433,21 @@ function buildMetaLine(requestBody) {
 }
 
 // WHAT THIS DOES: turns the API's finish_reason into the plain-language
-// stop-reason badge the spec asks for.
-function describeFinishReason(finishReason, maxTokens) {
-  if (finishReason === 'length') return 'hit max tokens (' + maxTokens + ')';
+// stop-reason badge the spec asks for, including the special case where
+// the whole token budget was spent thinking and no visible answer came
+// out the other side.
+function describeFinishReason(finishReason, maxTokens, spentEntirelyOnThinking) {
+  if (finishReason === 'length') {
+    return spentEntirelyOnThinking
+      ? 'hit max tokens (' + maxTokens + '), spent entirely on thinking'
+      : 'hit max tokens (' + maxTokens + ')';
+  }
   if (finishReason === 'stop') return 'end of sequence';
   return finishReason || 'unknown';
 }
 
-// WHAT THIS DOES: copies the three real usage numbers the Chat Completions
-// API returns into the Token usage panel. The API doesn't break reasoning
+// WHAT THIS DOES: copies the real usage numbers the Chat Completions API
+// returns into the Token usage panel. The API doesn't break reasoning
 // tokens out separately (they're folded into "output"), so that row stays
 // a dash until Stage 5 adds an approximation from the streamed thinking
 // text.
@@ -1352,12 +1458,40 @@ function updateTokenUsage(usage) {
   statTotalTokens.textContent = String(usage.total_tokens);
 }
 
-// WHAT THIS DOES: turns the button into a disabled "Sending…" state while
-// a request is in flight, and back again when it finishes either way.
-function setSendingState(isSending) {
+// WHAT THIS DOES: computes the three Speed panel numbers from timestamps
+// taken around the stream, plus the real completion token count once
+// it's known (tokens/sec is left as a dash if the stream was stopped
+// early, since there's no reliable count to divide by).
+function updateSpeedStats(startTime, firstTokenTime, endTime, usage) {
+  const totalSeconds = (endTime - startTime) / 1000;
+  statTotalTime.textContent = totalSeconds.toFixed(2) + 's';
+  statTtft.textContent = firstTokenTime !== null
+    ? ((firstTokenTime - startTime) / 1000).toFixed(2) + 's'
+    : '\u2013';
+  statTps.textContent = (usage && usage.completion_tokens && totalSeconds > 0)
+    ? (usage.completion_tokens / totalSeconds).toFixed(1) + ' tok/s'
+    : '\u2013';
+}
+
+// WHAT THIS DOES: puts the Send button into its disabled "Sending…" state,
+// or (once streaming starts) flips it into a live "Stop" button; restores
+// it to "Send" once the turn is completely finished.
+function setSendingState(isSending, isStreaming) {
   requestInFlight = isSending;
-  sendBtn.disabled = isSending;
-  sendBtn.textContent = isSending ? 'Sending\u2026' : 'Send';
+  if (!isSending) {
+    sendBtn.textContent = 'Send';
+    sendBtn.disabled = false;
+    sendBtn.classList.add('btn-accent');
+    sendBtn.classList.remove('btn-danger-outline');
+  } else if (isStreaming) {
+    sendBtn.textContent = 'Stop';
+    sendBtn.disabled = false;
+    sendBtn.classList.remove('btn-accent');
+    sendBtn.classList.add('btn-danger-outline');
+  } else {
+    sendBtn.textContent = 'Sending\u2026';
+    sendBtn.disabled = true;
+  }
 }
 
 // WHAT THIS DOES: reads the Groq error response and turns it into one of
@@ -1393,9 +1527,286 @@ async function handleApiError(response) {
 }
 
 // ============================================================================
-// WHAT THIS DOES: the Send button. Appends the user's turn, sends the
-// whole conversation so far to the Groq API as one non-streaming request,
-// and renders the reply (or a plain-language error) when it comes back.
+// WHAT THIS DOES: a small hand-written markdown renderer. It escapes all
+// HTML first (so literal "<" in the model's output can never be read as a
+// real tag), then adds back a handful of markdown constructs: fenced code
+// blocks (each with a Copy button), headings, bold, inline code, and
+// bullet/numbered lists.
+// ============================================================================
+function escapeHtml(str) {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function renderMarkdown(rawText) {
+  // Pull fenced code blocks out first, so nothing inside them is touched
+  // by the escaping or the inline rules below; they're escaped and put
+  // back, verbatim, at the very end.
+  const codeBlocks = [];
+  let text = rawText.replace(/```(\w*)\n?([\s\S]*?)```/g, (match, lang, code) => {
+    codeBlocks.push({ lang: lang || '', code: code.replace(/\n$/, '') });
+    return '\u0000CODEBLOCK' + (codeBlocks.length - 1) + '\u0000';
+  });
+
+  text = escapeHtml(text);
+
+  text = text.replace(/^### (.*)$/gm, '<h3>$1</h3>');
+  text = text.replace(/^## (.*)$/gm, '<h2>$1</h2>');
+  text = text.replace(/^# (.*)$/gm, '<h1>$1</h1>');
+
+  text = text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  // Group consecutive "- " / "* " lines into one <ul>.
+  text = text.replace(/(^|\n)((?:[-*] .*(?:\n|$))+)/g, (match, lead, block) => {
+    const items = block.trim().split('\n')
+      .map((line) => '<li>' + line.replace(/^[-*]\s+/, '') + '</li>').join('');
+    return lead + '<ul>' + items + '</ul>';
+  });
+
+  // Group consecutive "1. " style lines into one <ol>.
+  text = text.replace(/(^|\n)((?:\d+\. .*(?:\n|$))+)/g, (match, lead, block) => {
+    const items = block.trim().split('\n')
+      .map((line) => '<li>' + line.replace(/^\d+\.\s+/, '') + '</li>').join('');
+    return lead + '<ol>' + items + '</ol>';
+  });
+
+  // Whatever is left becomes paragraphs, with single line breaks as <br>.
+  // A code-block placeholder is left alone here too — it's swapped for a
+  // real <div> block below, and a <div> can't sit inside a <p>.
+  text = text.split('\n\n').map((para) => {
+    const trimmed = para.trim();
+    if (trimmed === '' || /^<(h[1-3]|ul|ol)>/.test(trimmed) || /^\u0000CODEBLOCK\d+\u0000$/.test(trimmed)) {
+      return para;
+    }
+    return '<p>' + para.replace(/\n/g, '<br>') + '</p>';
+  }).join('');
+
+  text = text.replace(/\u0000CODEBLOCK(\d+)\u0000/g, (match, idx) => {
+    const block = codeBlocks[parseInt(idx, 10)];
+    const escapedCode = escapeHtml(block.code);
+    const label = block.lang || 'code';
+    return '<div class="code-block"><div class="code-block-header"><span>' + escapeHtml(label) +
+      '</span><button type="button" class="code-copy-btn" data-code-index="' + idx +
+      '">Copy</button></div><pre><code>' + escapedCode + '</code></pre></div>';
+  });
+
+  return { html: text, codeBlocks };
+}
+
+// ============================================================================
+// WHAT THIS DOES: builds the empty shell of a streaming assistant bubble
+// up front (fixed slots, in display order, for the Thinking panel, the
+// web-search status, the growing answer text, and the source cards), so
+// the rest of the streaming code can just fill each slot in as data
+// arrives instead of juggling insertion order.
+// ============================================================================
+function createAssistantStreamBubble() {
+  chatEmptyState.style.display = 'none';
+
+  const row = document.createElement('div');
+  row.className = 'message-row assistant';
+
+  const bubble = document.createElement('div');
+  bubble.className = 'message-bubble';
+
+  const thinkingSlot = document.createElement('div');
+  const searchSlot = document.createElement('div');
+  const textEl = document.createElement('div');
+  textEl.className = 'message-text';
+  const sourceCardsSlot = document.createElement('div');
+  sourceCardsSlot.className = 'source-cards';
+
+  bubble.appendChild(thinkingSlot);
+  bubble.appendChild(searchSlot);
+  bubble.appendChild(textEl);
+  bubble.appendChild(sourceCardsSlot);
+
+  row.appendChild(bubble);
+  chatMessages.appendChild(row);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+
+  return {
+    row: row,
+    bubble: bubble,
+    thinkingSlot: thinkingSlot,
+    searchSlot: searchSlot,
+    textEl: textEl,
+    sourceCardsSlot: sourceCardsSlot,
+    thinkingDetailsEl: null,
+    thinkingTextEl: null,
+    searchStatusEl: null,
+    browserResults: [],
+    renderScheduled: false,
+  };
+}
+
+// WHAT THIS DOES: streams reasoning text into a collapsible "Thinking…"
+// panel, creating the panel the first time any reasoning text arrives.
+function appendReasoningDelta(refs, deltaText) {
+  if (!refs.thinkingDetailsEl) {
+    const details = document.createElement('details');
+    details.className = 'thinking-panel';
+    details.open = true;
+    const summary = document.createElement('summary');
+    summary.textContent = 'Thinking\u2026';
+    const body = document.createElement('div');
+    body.className = 'thinking-text';
+    details.appendChild(summary);
+    details.appendChild(body);
+    refs.thinkingSlot.appendChild(details);
+    refs.thinkingDetailsEl = details;
+    refs.thinkingTextEl = body;
+  }
+  refs.thinkingTextEl.textContent += deltaText;
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+// WHAT THIS DOES: collapses the Thinking panel the moment the visible
+// answer starts, since the person doesn't need it open once there's an
+// answer to read.
+function collapseThinkingPanel(refs) {
+  if (refs.thinkingDetailsEl && refs.thinkingDetailsEl.open) {
+    refs.thinkingDetailsEl.open = false;
+    refs.thinkingDetailsEl.querySelector('summary').textContent = 'Thinking';
+  }
+}
+
+// WHAT THIS DOES: re-renders the full answer as markdown and wires up
+// each code block's Copy button. Called at most once per animation frame
+// (see scheduleAssistantRender) so a long answer doesn't re-parse on
+// every single streamed token.
+function renderAssistantText(refs, fullText) {
+  const rendered = renderMarkdown(fullText);
+  refs.textEl.innerHTML = rendered.html;
+  refs.textEl.querySelectorAll('.code-copy-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = parseInt(btn.dataset.codeIndex, 10);
+      navigator.clipboard.writeText(rendered.codeBlocks[idx].code).then(() => {
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
+      });
+    });
+  });
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+}
+
+function scheduleAssistantRender(refs, getFullText) {
+  if (refs.renderScheduled) return;
+  refs.renderScheduled = true;
+  requestAnimationFrame(() => {
+    refs.renderScheduled = false;
+    renderAssistantText(refs, getFullText());
+  });
+}
+
+// WHAT THIS DOES: shows "Searching the web…" the first time the model
+// calls the browser_search tool, and collects whatever sources come back
+// with it.
+function ensureSearchStatus(refs) {
+  if (!refs.searchStatusEl) {
+    const el = document.createElement('div');
+    el.className = 'search-status';
+    el.textContent = 'Searching the web\u2026';
+    refs.searchSlot.appendChild(el);
+    refs.searchStatusEl = el;
+  }
+}
+
+function handleExecutedTools(refs, executedTools) {
+  for (const tool of executedTools) {
+    if (tool.type === 'browser_search') {
+      ensureSearchStatus(refs);
+      if (tool.browser_results && tool.browser_results.length) {
+        refs.browserResults = refs.browserResults.concat(tool.browser_results);
+      }
+    }
+  }
+}
+
+// WHAT THIS DOES: once the stream ends, turns "Searching the web…" into
+// the numbered [1][2][3] source cards the spec asks for (or a short "no
+// sources" note if the tool ran but returned nothing).
+function finalizeSearchUi(refs) {
+  if (!refs.searchStatusEl) return;
+
+  if (refs.browserResults.length > 0) {
+    refs.searchStatusEl.remove();
+    refs.browserResults.forEach((result, i) => {
+      const card = document.createElement('a');
+      card.className = 'source-card';
+      card.href = result.url || '#';
+      card.target = '_blank';
+      card.rel = 'noopener noreferrer';
+
+      const indexEl = document.createElement('span');
+      indexEl.className = 'source-index';
+      indexEl.textContent = '[' + (i + 1) + ']';
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'source-title';
+      titleEl.textContent = result.title || result.url || 'Source';
+
+      card.appendChild(indexEl);
+      card.appendChild(titleEl);
+      refs.sourceCardsSlot.appendChild(card);
+    });
+  } else {
+    refs.searchStatusEl.textContent = 'Searched the web (no sources were returned).';
+  }
+}
+
+// WHAT THIS DOES: adds the stop-reason badge, the meta line, and the Copy
+// button under the finished reply — the same information every assistant
+// message has always shown, just added once streaming is done rather
+// than all at once.
+function finalizeAssistantMeta(refs, metaText, stopReasonText, fullTextForCopy) {
+  const metaEl = document.createElement('div');
+  metaEl.className = 'message-meta';
+
+  if (stopReasonText) {
+    const badge = document.createElement('span');
+    badge.className = 'stop-reason-badge';
+    badge.textContent = stopReasonText;
+    metaEl.appendChild(badge);
+  }
+
+  const metaTextEl = document.createElement('span');
+  metaTextEl.textContent = metaText;
+  metaEl.appendChild(metaTextEl);
+
+  const copyBtn = document.createElement('button');
+  copyBtn.className = 'message-copy-btn';
+  copyBtn.type = 'button';
+  copyBtn.textContent = 'Copy';
+  copyBtn.addEventListener('click', () => {
+    navigator.clipboard.writeText(fullTextForCopy).then(() => {
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1200);
+    });
+  });
+  metaEl.appendChild(copyBtn);
+
+  refs.bubble.appendChild(metaEl);
+}
+
+// WHAT THIS DOES: aborts the in-flight stream; the loop in handleSend
+// notices the AbortError, keeps whatever text has streamed in so far, and
+// marks the turn as stopped by the person rather than finished normally.
+function stopGeneration() {
+  if (currentAbortController) currentAbortController.abort();
+}
+
+// ============================================================================
+// WHAT THIS DOES: the Send button. Appends the user's turn, streams the
+// whole conversation so far from the Groq API, and renders the reply
+// live: reasoning into the Thinking panel, search activity into the
+// search status/source cards, and the answer itself through the markdown
+// renderer — or a plain-language error if something goes wrong.
 // ============================================================================
 async function handleSend() {
   if (requestInFlight) return;
@@ -1413,10 +1824,24 @@ async function handleSend() {
   conversationMessages.push({ role: 'user', content: text });
   promptInput.value = '';
 
-  const requestBody = buildRequestBody(false);
+  const requestBody = buildRequestBody(true);
   requestJsonView.textContent = JSON.stringify(requestBody, null, 2);
 
-  setSendingState(true);
+  setSendingState(true, false);
+  const refs = createAssistantStreamBubble();
+
+  const controller = new AbortController();
+  currentAbortController = controller;
+
+  const startTime = performance.now();
+  let firstTokenTime = null;
+  let assistantText = '';
+  let reasoningText = '';
+  let finishReason = null;
+  let usage = null;
+  let userStopped = false;
+  let networkFailed = false;
+
   try {
     const response = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
       method: 'POST',
@@ -1425,40 +1850,125 @@ async function handleSend() {
         'Authorization': 'Bearer ' + apiKey,
       },
       body: JSON.stringify(requestBody),
+      signal: controller.signal,
     });
 
     if (!response.ok) {
+      refs.row.remove();
       await handleApiError(response);
+      currentAbortController = null;
+      setSendingState(false);
       return;
     }
 
-    const data = await response.json();
-    const choice = data.choices[0];
-    const assistantText = (choice.message && choice.message.content) || '';
-    conversationMessages.push({ role: 'assistant', content: assistantText });
+    setSendingState(true, true);
 
-    const stopBadge = describeFinishReason(choice.finish_reason, requestBody.max_completion_tokens);
-    appendMessage('assistant', assistantText, buildMetaLine(requestBody), stopBadge);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
 
-    updateTokenUsage(data.usage);
-  } catch (networkError) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop(); // the last entry may be a partial line; keep it for next time
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+
+        let chunk;
+        try {
+          chunk = JSON.parse(payload);
+        } catch (parseError) {
+          continue; // an incomplete line slipped through; skip it
+        }
+
+        if (chunk.usage) usage = chunk.usage;
+
+        const choice = chunk.choices && chunk.choices[0];
+        if (!choice) continue;
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+
+        const delta = choice.delta || {};
+
+        if (delta.reasoning) {
+          if (firstTokenTime === null) firstTokenTime = performance.now();
+          reasoningText += delta.reasoning;
+          appendReasoningDelta(refs, delta.reasoning);
+        }
+
+        if (delta.content) {
+          if (firstTokenTime === null) firstTokenTime = performance.now();
+          assistantText += delta.content;
+          collapseThinkingPanel(refs);
+          scheduleAssistantRender(refs, () => assistantText);
+        }
+
+        if (delta.executed_tools) {
+          handleExecutedTools(refs, delta.executed_tools);
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      userStopped = true;
+    } else {
+      networkFailed = true;
+    }
+  }
+
+  currentAbortController = null;
+  renderAssistantText(refs, assistantText); // make sure the final text is on screen, even if a frame was still pending
+  finalizeSearchUi(refs);
+
+  if (networkFailed) {
     appendErrorMessage(
       'Could not reach the Groq API. Check your internet connection and try again.',
-      String(networkError && networkError.message ? networkError.message : networkError)
+      'The connection was interrupted while streaming the response.'
     );
-  } finally {
     setSendingState(false);
+    return;
   }
+
+  const endTime = performance.now();
+
+  if (assistantText) conversationMessages.push({ role: 'assistant', content: assistantText });
+
+  const spentEntirelyOnThinking = finishReason === 'length' && assistantText === '' && reasoningText !== '';
+  const stopBadge = userStopped
+    ? 'stopped by you'
+    : describeFinishReason(finishReason, requestBody.max_completion_tokens, spentEntirelyOnThinking);
+
+  finalizeAssistantMeta(refs, buildMetaLine(requestBody), stopBadge, assistantText);
+  updateTokenUsage(usage);
+  updateSpeedStats(startTime, firstTokenTime, endTime, usage);
+
+  setSendingState(false);
 }
 
-sendBtn.addEventListener('click', handleSend);
+sendBtn.addEventListener('click', () => {
+  if (requestInFlight) {
+    stopGeneration();
+  } else {
+    handleSend();
+  }
+});
 
-// Ctrl+Enter / Cmd+Enter submits from inside the textarea.
+// Ctrl+Enter / Cmd+Enter submits from inside the textarea; Escape stops a
+// reply that's currently streaming in and keeps the partial text.
 promptInput.addEventListener('keydown', (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
     event.preventDefault();
     handleSend();
   }
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && requestInFlight) stopGeneration();
 });
 
 // ============================================================================
@@ -1468,6 +1978,7 @@ promptInput.addEventListener('keydown', (event) => {
 // conversation that just got cleared.
 // ============================================================================
 resetConversationBtn.addEventListener('click', () => {
+  if (requestInFlight) stopGeneration();
   conversationMessages = [];
 
   chatMessages.innerHTML = '';
