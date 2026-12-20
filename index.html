@@ -432,6 +432,30 @@ input[type="password"] {
 
 .message-copy-btn:hover { color: var(--text); }
 
+.stop-reason-badge {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+
+.message-row.error .message-bubble {
+  background: var(--danger-soft);
+  border: 1px solid var(--danger);
+}
+
+.message-raw-error {
+  margin-top: var(--space-2);
+  font-size: 11px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .prompt-area {
   border-top: 1px solid var(--border);
   background: var(--surface);
@@ -551,11 +575,25 @@ input[type="password"] {
   color: var(--text-muted);
   display: flex;
   gap: 6px;
+  align-items: flex-start;
 }
 
-.why-mark { flex: 0 0 auto; }
+.why-mark { flex: 0 0 auto; font-family: var(--font-mono); }
 .why-mark.yes { color: var(--success); }
 .why-mark.no { color: var(--text-faint); }
+
+.why-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.why-snippet {
+  color: var(--text-faint);
+  font-style: italic;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
 
 .why-pending { color: var(--text-faint); font-style: italic; }
 
@@ -822,6 +860,7 @@ Output:</textarea>
 // ============================================================================
 // WHAT THIS DOES: grabs every DOM element we need, once, by id.
 // ============================================================================
+const modelSelectEl = document.getElementById('model-select');
 const apiKeyInput = document.getElementById('api-key-input');
 const toggleKeyVisibilityBtn = document.getElementById('toggle-key-visibility-btn');
 const rememberKeyCheckbox = document.getElementById('remember-key-checkbox');
@@ -921,11 +960,260 @@ toggleKeyVisibilityBtn.addEventListener('click', () => {
 loadRememberedKey();
 
 // ============================================================================
+// WHAT THIS DOES: element references used only by the prompt-analysis panel.
+// ============================================================================
+const shotBadgeEl = document.getElementById('shot-badge');
+const chipRowEl = document.getElementById('chip-row');
+const whyListEl = document.getElementById('why-list');
+
+// ============================================================================
+// WHAT THIS DOES: shortens a snippet of matched text so it fits in the
+// "Why" list without wrapping the whole panel, collapsing newlines to
+// spaces along the way.
+// ============================================================================
+function truncate(str, maxLen) {
+  const flat = str.replace(/\s+/g, ' ').trim();
+  return flat.length > maxLen ? flat.slice(0, maxLen - 1) + '\u2026' : flat;
+}
+
+// ============================================================================
+// WHAT THIS DOES: pulls out every "Label: content" line in the prompt, in
+// order, so the pair-counting rules below can walk through them. This is
+// the shared building block for the Input/Output, Q/A, and "other
+// repeated labels" rules.
+// ============================================================================
+function parseLabelLines(text) {
+  const labelLineRe = /^\s*([A-Za-z][A-Za-z0-9 _-]{0,24})\s*:\s*(.*)$/;
+  const result = [];
+  for (const raw of text.split('\n')) {
+    const match = raw.match(labelLineRe);
+    if (match) {
+      result.push({ label: match[1].trim(), content: match[2] });
+    }
+  }
+  return result;
+}
+
+// ============================================================================
+// WHAT THIS DOES: given a list of parsed label lines and two sets of label
+// names (e.g. ["input","in"] and ["output","out"]), counts how many times
+// a label-A line is later answered by a non-empty label-B line. A
+// label-A with no answered label-B after it (the live, unanswered query)
+// is correctly left uncounted.
+// ============================================================================
+function countAnsweredPairs(parsedLines, aliasesA, aliasesB) {
+  let pendingA = null;
+  let count = 0;
+  let snippet = '';
+  for (const line of parsedLines) {
+    const key = line.label.toLowerCase();
+    if (aliasesA.includes(key)) {
+      pendingA = line;
+    } else if (aliasesB.includes(key)) {
+      if (pendingA && line.content.trim() !== '') {
+        count++;
+        if (!snippet) {
+          snippet = pendingA.label + ': ' + truncate(pendingA.content, 28) +
+                    '  /  ' + line.label + ': ' + truncate(line.content, 28);
+        }
+        pendingA = null;
+      }
+    }
+  }
+  return { count, snippet };
+}
+
+// WHAT THIS DOES: the "other repeated labels" rule — finds the first two
+// distinct label names that aren't Input/Output or Q/A (e.g. "Review" /
+// "Sentiment") and counts answered pairs the same way as above.
+function detectOtherLabelPairs(parsedLines) {
+  const reserved = ['input', 'in', 'output', 'out', 'q', 'question', 'a', 'answer'];
+  const others = parsedLines.filter((l) => !reserved.includes(l.label.toLowerCase()));
+  const seenLabels = [];
+  for (const line of others) {
+    const key = line.label.toLowerCase();
+    if (!seenLabels.includes(key)) seenLabels.push(key);
+    if (seenLabels.length === 2) break;
+  }
+  if (seenLabels.length < 2) return { count: 0, snippet: '' };
+  return countAnsweredPairs(others, [seenLabels[0]], [seenLabels[1]]);
+}
+
+// WHAT THIS DOES: the arrow rule — lines like "cat => animal" or
+// "2 + 2 -> 4", one example per line.
+function detectArrowExamples(text) {
+  const re = /^(.*\S)\s*(?:=>|->)\s*(\S.*)$/;
+  let count = 0;
+  let snippet = '';
+  for (const raw of text.split('\n')) {
+    const match = raw.match(re);
+    if (match) {
+      count++;
+      if (!snippet) snippet = truncate(raw, 56);
+    }
+  }
+  return { count, snippet };
+}
+
+// WHAT THIS DOES: the quoted-pairs rule — a quoted bit of text followed by
+// a label, like "happy" -> positive or "happy": positive.
+function detectQuotedPairs(text) {
+  const re = /^\s*["\u201c']([^"\u201c\u201d']{1,120})["\u201d']\s*(?:[-:]|=>|->)\s*(\S.*)$/;
+  let count = 0;
+  let snippet = '';
+  for (const raw of text.split('\n')) {
+    const match = raw.match(re);
+    if (match) {
+      count++;
+      if (!snippet) snippet = truncate(raw, 56);
+    }
+  }
+  return { count, snippet };
+}
+
+// WHAT THIS DOES: the block-separator rule — a line of "###" or "---" on
+// its own marks the end of one example block; N separators means N
+// completed blocks before the final, unanswered query block.
+function detectBlockSeparators(text) {
+  const re = /^\s*(#{3,}|-{3,})\s*$/;
+  let count = 0;
+  let snippet = '';
+  for (const raw of text.split('\n')) {
+    if (re.test(raw)) {
+      count++;
+      if (!snippet) snippet = raw.trim();
+    }
+  }
+  return { count, snippet };
+}
+
+// WHAT THIS DOES: the four prompting-pattern chips. Each just looks for a
+// handful of common phrasings and reports the first match, if any.
+function detectChainOfThought(text) {
+  const re = /\b(step[- ]by[- ]step|let'?s think|think (?:it )?through|show your (?:reasoning|work)|explain your reasoning|reason(?:ing)? before (?:answering|responding))\b/i;
+  const match = text.match(re);
+  return { matched: !!match, snippet: match ? truncate(match[0], 56) : '' };
+}
+
+function detectRolePrompting(text) {
+  const re = /\b(you(?:'re| are) (?:a|an|the) [a-z][a-z\s-]{2,40}|act as (?:a|an) [a-z][a-z\s-]{2,40}|as an? expert [a-z\s-]{0,40}|imagine you are [a-z\s-]{2,40}|your role is [a-z\s-]{2,40}|take on the role of [a-z\s-]{2,40})\b/i;
+  const match = text.match(re);
+  return { matched: !!match, snippet: match ? truncate(match[0], 56) : '' };
+}
+
+function detectNegativeConstraint(text) {
+  const re = /\b(do not [a-z\s-]{2,40}|don'?t [a-z\s-]{2,40}|never [a-z\s-]{2,40}|avoid [a-z\s-]{2,40}|without [a-z\s-]{2,40}|must not [a-z\s-]{2,40}|refrain from [a-z\s-]{2,40}|should(?:n'?t| not) [a-z\s-]{2,40})\b/i;
+  const match = text.match(re);
+  return { matched: !!match, snippet: match ? truncate(match[0], 56) : '' };
+}
+
+function detectFormatConstraint(text) {
+  const re = /\b(respond (?:in|with) [a-z\s-]{2,40}|return (?:as|in) [a-z\s-]{2,40}|output (?:as|in) [a-z\s-]{2,40}|in the format[a-z\s:.,-]{0,60}|format\s*:\s*[a-z\s-]{2,40}|use (?:bullet points|markdown|json|a table|csv)|wrap (?:it |your answer )?in [a-z\s-]{2,40}|single word|one word only|as (?:a )?(?:json|table|list|csv))\b/i;
+  const match = text.match(re);
+  return { matched: !!match, snippet: match ? truncate(match[0], 56) : '' };
+}
+
+// ============================================================================
+// WHAT THIS DOES: runs every detection rule over the current prompt text
+// and returns the shot count (the LARGEST count among the counting
+// rules, never their sum) plus every rule's individual result, so the
+// "Why" list can show all of them.
+// ============================================================================
+function analyzePrompt(text) {
+  const parsedLines = parseLabelLines(text);
+
+  const countingResults = [
+    { label: 'Input: / Output: pairs', result: countAnsweredPairs(parsedLines, ['input', 'in'], ['output', 'out']) },
+    { label: 'Q: / A: pairs', result: countAnsweredPairs(parsedLines, ['q', 'question'], ['a', 'answer']) },
+    { label: 'Other repeated labels', result: detectOtherLabelPairs(parsedLines) },
+    { label: 'Arrow-style examples (=> or ->)', result: detectArrowExamples(text) },
+    { label: 'Quoted text paired with a label', result: detectQuotedPairs(text) },
+    { label: 'Blocks split by ### or ---', result: detectBlockSeparators(text) },
+  ];
+
+  const chipResults = [
+    { label: 'Chain-of-thought', result: detectChainOfThought(text) },
+    { label: 'Role prompting', result: detectRolePrompting(text) },
+    { label: 'Negative constraint', result: detectNegativeConstraint(text) },
+    { label: 'Format constraint', result: detectFormatConstraint(text) },
+  ];
+
+  const shotCount = countingResults.reduce((max, r) => Math.max(max, r.result.count), 0);
+
+  return { shotCount, countingResults, chipResults };
+}
+
+// ============================================================================
+// WHAT THIS DOES: draws the shot badge, the four chips, and the full
+// "Why" list (every rule, ticked with its matched text or a grey cross).
+// ============================================================================
+function renderPromptAnalysis(analysis) {
+  const { shotCount, countingResults, chipResults } = analysis;
+
+  if (shotCount === 0) {
+    shotBadgeEl.textContent = 'ZERO-SHOT';
+  } else if (shotCount === 1) {
+    shotBadgeEl.textContent = 'ONE-SHOT';
+  } else {
+    shotBadgeEl.textContent = 'FEW-SHOT (' + shotCount + ')';
+  }
+
+  chipRowEl.innerHTML = '';
+  for (const { label, result } of chipResults) {
+    const chip = document.createElement('span');
+    chip.className = 'chip' + (result.matched ? ' matched' : '');
+    chip.textContent = label;
+    chipRowEl.appendChild(chip);
+  }
+
+  whyListEl.innerHTML = '';
+  for (const { label, result } of [...countingResults, ...chipResults]) {
+    const matched = 'count' in result ? result.count > 0 : result.matched;
+
+    const li = document.createElement('li');
+    li.className = 'why-item';
+
+    const mark = document.createElement('span');
+    mark.className = 'why-mark ' + (matched ? 'yes' : 'no');
+    mark.textContent = matched ? '\u2713' : '\u2717';
+    li.appendChild(mark);
+
+    const content = document.createElement('div');
+    content.className = 'why-content';
+
+    const labelEl = document.createElement('span');
+    labelEl.textContent = 'count' in result && result.count > 0 ? label + ' (' + result.count + ')' : label;
+    content.appendChild(labelEl);
+
+    if (matched && result.snippet) {
+      const snippetEl = document.createElement('span');
+      snippetEl.className = 'why-snippet';
+      snippetEl.textContent = '"' + result.snippet + '"';
+      content.appendChild(snippetEl);
+    }
+
+    li.appendChild(content);
+    whyListEl.appendChild(li);
+  }
+}
+
+// Re-run the analysis 300ms after the person stops typing, and once
+// immediately so the pre-filled example prompt is already analyzed.
+let analysisTimer = null;
+promptInput.addEventListener('input', () => {
+  clearTimeout(analysisTimer);
+  analysisTimer = setTimeout(() => {
+    renderPromptAnalysis(analyzePrompt(promptInput.value));
+  }, 300);
+});
+renderPromptAnalysis(analyzePrompt(promptInput.value));
+
+// ============================================================================
 // WHAT THIS DOES: appends one message bubble to the chat column. Used for
 // both user and assistant messages; "meta" is the small line under an
 // assistant reply (model, temperature, max tokens).
 // ============================================================================
-function appendMessage(role, text, meta) {
+function appendMessage(role, text, meta, stopReasonText) {
   chatEmptyState.style.display = 'none';
 
   const row = document.createElement('div');
@@ -942,6 +1230,13 @@ function appendMessage(role, text, meta) {
   if (role === 'assistant') {
     const metaEl = document.createElement('div');
     metaEl.className = 'message-meta';
+
+    if (stopReasonText) {
+      const badge = document.createElement('span');
+      badge.className = 'stop-reason-badge';
+      badge.textContent = stopReasonText;
+      metaEl.appendChild(badge);
+    }
 
     const metaText = document.createElement('span');
     metaText.textContent = meta || '';
@@ -965,23 +1260,195 @@ function appendMessage(role, text, meta) {
   row.appendChild(bubble);
   chatMessages.appendChild(row);
   chatMessages.scrollTop = chatMessages.scrollHeight;
+  return bubble;
+}
+
+// WHAT THIS DOES: renders a request failure as its own bubble — a plain-
+// language explanation up top, and the API's own error message underneath
+// in small grey text, exactly as the spec asks for.
+function appendErrorMessage(plainText, rawText) {
+  chatEmptyState.style.display = 'none';
+
+  const row = document.createElement('div');
+  row.className = 'message-row error';
+
+  const bubble = document.createElement('div');
+  bubble.className = 'message-bubble';
+
+  const textEl = document.createElement('div');
+  textEl.className = 'message-text';
+  textEl.textContent = plainText;
+  bubble.appendChild(textEl);
+
+  if (rawText) {
+    const rawEl = document.createElement('div');
+    rawEl.className = 'message-raw-error';
+    rawEl.textContent = rawText;
+    bubble.appendChild(rawEl);
+  }
+
+  row.appendChild(bubble);
+  chatMessages.appendChild(row);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
 // ============================================================================
-// WHAT THIS DOES: the Send button, for this stage, only proves the layout
-// works end to end — it appends the user's message and a placeholder
-// reply. Stage 3 replaces the placeholder with a real Groq API call.
+// WHAT THIS DOES: Stage 3 state — the running conversation sent to the API
+// on every turn, the endpoint URL, and a flag that stops a second request
+// from starting (by keyboard shortcut) while one is already in flight.
 // ============================================================================
-function handleSend() {
+const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+let conversationMessages = [];
+let requestInFlight = false;
+
+// WHAT THIS DOES: reads every control in the left column into one plain
+// request-body object. "stream" is passed in by the caller, since Stage 3
+// only ever sends false — Stage 4 adds true.
+function buildRequestBody(stream) {
+  const body = {
+    model: modelSelectEl.value,
+    messages: conversationMessages.slice(),
+    temperature: parseFloat(temperatureSlider.value),
+    max_completion_tokens: parseInt(maxTokensSlider.value, 10),
+    stream: stream,
+  };
+
+  // Groq accepts at most 4 stop sequences; silently keep only the first 4
+  // rather than letting the API reject the whole request over it.
+  const stopSequences = stopSequencesInput.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .slice(0, 4);
+  if (stopSequences.length > 0) body.stop = stopSequences;
+
+  return body;
+}
+
+// WHAT THIS DOES: the small "(model, temp, max tokens)" line under every
+// assistant reply.
+function buildMetaLine(requestBody) {
+  return '(' + requestBody.model + ', temp ' + requestBody.temperature.toFixed(2) +
+         ', max ' + requestBody.max_completion_tokens + ' tokens)';
+}
+
+// WHAT THIS DOES: turns the API's finish_reason into the plain-language
+// stop-reason badge the spec asks for.
+function describeFinishReason(finishReason, maxTokens) {
+  if (finishReason === 'length') return 'hit max tokens (' + maxTokens + ')';
+  if (finishReason === 'stop') return 'end of sequence';
+  return finishReason || 'unknown';
+}
+
+// WHAT THIS DOES: copies the three real usage numbers the Chat Completions
+// API returns into the Token usage panel. The API doesn't break reasoning
+// tokens out separately (they're folded into "output"), so that row stays
+// a dash until Stage 5 adds an approximation from the streamed thinking
+// text.
+function updateTokenUsage(usage) {
+  if (!usage) return;
+  statInputTokens.textContent = String(usage.prompt_tokens);
+  statOutputTokens.textContent = String(usage.completion_tokens);
+  statTotalTokens.textContent = String(usage.total_tokens);
+}
+
+// WHAT THIS DOES: turns the button into a disabled "Sending…" state while
+// a request is in flight, and back again when it finishes either way.
+function setSendingState(isSending) {
+  requestInFlight = isSending;
+  sendBtn.disabled = isSending;
+  sendBtn.textContent = isSending ? 'Sending\u2026' : 'Send';
+}
+
+// WHAT THIS DOES: reads the Groq error response and turns it into one of
+// the five plain-language messages the spec calls for, with the API's own
+// message kept alongside in small grey text.
+async function handleApiError(response) {
+  let rawMessage = 'HTTP ' + response.status;
+  let code = '';
+  try {
+    const errorBody = await response.json();
+    if (errorBody && errorBody.error) {
+      rawMessage = errorBody.error.message || rawMessage;
+      code = errorBody.error.code || '';
+    }
+  } catch (parseError) {
+    // The error body wasn't JSON; rawMessage already has a fallback.
+  }
+
+  let plainText;
+  if (response.status === 401) {
+    plainText = 'Your API key was rejected. Double-check it and try again.';
+  } else if (response.status === 429) {
+    plainText = 'Rate limit reached. Wait a moment before sending another message.';
+  } else if (response.status === 404 && code === 'model_not_found') {
+    plainText = 'This model is no longer available. Pick a different one from the dropdown.';
+  } else if (code === 'context_length_exceeded') {
+    plainText = 'This conversation is too long for the model\u2019s context window. Try resetting the conversation.';
+  } else {
+    plainText = 'The request failed (HTTP ' + response.status + ').';
+  }
+
+  appendErrorMessage(plainText, rawMessage);
+}
+
+// ============================================================================
+// WHAT THIS DOES: the Send button. Appends the user's turn, sends the
+// whole conversation so far to the Groq API as one non-streaming request,
+// and renders the reply (or a plain-language error) when it comes back.
+// ============================================================================
+async function handleSend() {
+  if (requestInFlight) return;
+
   const text = promptInput.value.trim();
   if (!text) return;
 
+  const apiKey = apiKeyInput.value.trim();
+  if (!apiKey) {
+    appendErrorMessage('Add your Groq API key above before sending.', '');
+    return;
+  }
+
   appendMessage('user', text);
-  appendMessage(
-    'assistant',
-    'This is a layout placeholder. A real streamed reply from the Groq API arrives once Stage 3 is built.',
-    '(' + document.getElementById('model-select').value + ', temp ' + temperatureSlider.value + ', max ' + maxTokensSlider.value + ' tokens)'
-  );
+  conversationMessages.push({ role: 'user', content: text });
+  promptInput.value = '';
+
+  const requestBody = buildRequestBody(false);
+  requestJsonView.textContent = JSON.stringify(requestBody, null, 2);
+
+  setSendingState(true);
+  try {
+    const response = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + apiKey,
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!response.ok) {
+      await handleApiError(response);
+      return;
+    }
+
+    const data = await response.json();
+    const choice = data.choices[0];
+    const assistantText = (choice.message && choice.message.content) || '';
+    conversationMessages.push({ role: 'assistant', content: assistantText });
+
+    const stopBadge = describeFinishReason(choice.finish_reason, requestBody.max_completion_tokens);
+    appendMessage('assistant', assistantText, buildMetaLine(requestBody), stopBadge);
+
+    updateTokenUsage(data.usage);
+  } catch (networkError) {
+    appendErrorMessage(
+      'Could not reach the Groq API. Check your internet connection and try again.',
+      String(networkError && networkError.message ? networkError.message : networkError)
+    );
+  } finally {
+    setSendingState(false);
+  }
 }
 
 sendBtn.addEventListener('click', handleSend);
@@ -995,11 +1462,14 @@ promptInput.addEventListener('keydown', (event) => {
 });
 
 // ============================================================================
-// WHAT THIS DOES: Reset conversation clears the transcript and puts the
-// speed/token panels back to their placeholder state, since those numbers
-// describe the conversation that just got cleared.
+// WHAT THIS DOES: Reset conversation clears the transcript, the running
+// message history sent to the API, and puts the speed/token panels back
+// to their placeholder state, since those numbers describe the
+// conversation that just got cleared.
 // ============================================================================
 resetConversationBtn.addEventListener('click', () => {
+  conversationMessages = [];
+
   chatMessages.innerHTML = '';
   chatMessages.appendChild(chatEmptyState);
   chatEmptyState.style.display = '';
