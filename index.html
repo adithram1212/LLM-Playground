@@ -801,7 +801,7 @@ input[type="password"] {
       <option value="openai/gpt-oss-20b">openai/gpt-oss-20b</option>
       <option value="openai/gpt-oss-120b">openai/gpt-oss-120b</option>
     </select>
-    <span class="topbar-model-hint">Model list updates once you enter an API key.</span>
+    <span class="topbar-model-hint" id="model-list-hint">Model list updates once you enter an API key.</span>
   </div>
 
   <div class="topbar-spacer"></div>
@@ -874,7 +874,7 @@ input[type="password"] {
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </label>
       </div>
-      <div class="field-note">Lets the model search the web before answering. Uses extra tokens and takes longer.</div>
+      <div class="field-note" id="web-search-note">Lets the model search the web before answering. Uses extra tokens and takes longer.</div>
     </div>
 
     <div class="field">
@@ -885,7 +885,7 @@ input[type="password"] {
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </label>
       </div>
-      <div class="field-note">The model thinks step by step before answering. Uses extra tokens and takes longer.</div>
+      <div class="field-note" id="reasoning-note">The model thinks step by step before answering. Uses extra tokens and takes longer.</div>
     </div>
 
     <div class="section-title">Conversation</div>
@@ -1000,6 +1000,14 @@ const temperatureValueLabel = document.getElementById('temperature-value');
 const maxTokensSlider = document.getElementById('max-tokens-slider');
 const maxTokensNumber = document.getElementById('max-tokens-number');
 const maxTokensValueLabel = document.getElementById('max-tokens-value');
+
+const stopSequencesInput = document.getElementById('stop-sequences-input');
+
+const webSearchToggle = document.getElementById('web-search-toggle');
+const webSearchNote = document.getElementById('web-search-note');
+const reasoningToggle = document.getElementById('reasoning-toggle');
+const reasoningNote = document.getElementById('reasoning-note');
+const modelListHintEl = document.getElementById('model-list-hint');
 
 const resetConversationBtn = document.getElementById('reset-conversation-btn');
 
@@ -1398,9 +1406,145 @@ let conversationMessages = [];
 let requestInFlight = false;
 let currentAbortController = null;
 
+// ============================================================================
+// WHAT THIS DOES: what each model can and can't do. "reasoning" is 'none'
+// (can't reason at all), 'always' (reasons no matter what), or 'optional'
+// (reasons only if asked). "reasoningFamily" says how to ask for it:
+// GPT-OSS models use the include_reasoning flag and already reason by
+// default, so we never need to send anything extra for them; every other
+// reasoning model uses reasoning_effort + reasoning_format instead. Any
+// model not listed here (a brand-new one the live /models endpoint
+// returned) gets the safest possible default: no reasoning, no web
+// search, so we never send a parameter a model might reject.
+// ============================================================================
+const MODEL_CAPABILITIES = {
+  'openai/gpt-oss-20b': { reasoning: 'always', reasoningFamily: 'gpt-oss', webSearch: true },
+  'openai/gpt-oss-120b': { reasoning: 'always', reasoningFamily: 'gpt-oss', webSearch: true },
+  'openai/gpt-oss-safeguard-20b': { reasoning: 'always', reasoningFamily: 'gpt-oss', webSearch: true },
+  'qwen/qwen3.8-27b': { reasoning: 'optional', reasoningFamily: 'effort', webSearch: false },
+  'minimaxai/minimax-m2.7': { reasoning: 'optional', reasoningFamily: 'effort', webSearch: false },
+  'meta-models/muse-spark-open': { reasoning: 'always', reasoningFamily: 'effort', webSearch: false },
+};
+const DEFAULT_CAPABILITY = { reasoning: 'none', reasoningFamily: 'effort', webSearch: false };
+const FALLBACK_MODELS = [
+  'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-safeguard-20b',
+  'qwen/qwen3.8-27b',
+  'minimaxai/minimax-m2.7',
+  'meta-models/muse-spark-open',
+];
+
+function getCapability(modelId) {
+  return MODEL_CAPABILITIES[modelId] || DEFAULT_CAPABILITY;
+}
+
+// WHAT THIS DOES: greys out a toggle and replaces its note with a one-line
+// reason whenever the selected model can't honor it — either because it
+// doesn't support the feature at all, or because the model always does it
+// and the choice isn't really ours to make.
+function applyModelCapabilities() {
+  const capability = getCapability(modelSelectEl.value);
+
+  if (capability.reasoning === 'none') {
+    reasoningToggle.checked = false;
+    reasoningToggle.disabled = true;
+    reasoningNote.textContent = 'This model doesn\u2019t support reasoning.';
+  } else if (capability.reasoning === 'always') {
+    reasoningToggle.checked = true;
+    reasoningToggle.disabled = true;
+    reasoningNote.textContent = 'This model always reasons before answering. Uses extra tokens and takes longer.';
+  } else {
+    reasoningToggle.disabled = false;
+    reasoningNote.textContent = 'The model thinks step by step before answering. Uses extra tokens and takes longer.';
+  }
+
+  if (!capability.webSearch) {
+    webSearchToggle.checked = false;
+    webSearchToggle.disabled = true;
+    webSearchNote.textContent = 'This model doesn\u2019t support web search.';
+  } else {
+    webSearchToggle.disabled = false;
+    webSearchNote.textContent = 'Lets the model search the web before answering. Uses extra tokens and takes longer.';
+  }
+}
+
+modelSelectEl.addEventListener('change', applyModelCapabilities);
+
+// WHAT THIS DOES: this playground only does text chat, so audio
+// (Whisper) and text-to-speech models are left out of the dropdown —
+// they don't work with the chat completions endpoint at all.
+function isChatModel(modelId) {
+  const lower = modelId.toLowerCase();
+  return !lower.includes('whisper') && !lower.includes('tts') && !lower.includes('orpheus');
+}
+
+// WHAT THIS DOES: rebuilds the model dropdown (alphabetically, per the
+// spec) and re-applies capability gating to whichever model ends up
+// selected, keeping the previous selection if it's still in the new list.
+function populateModelDropdown(modelIds, hintText) {
+  const previousSelection = modelSelectEl.value;
+
+  modelSelectEl.innerHTML = '';
+  modelIds.slice().sort().forEach((id) => {
+    const option = document.createElement('option');
+    option.value = id;
+    option.textContent = id;
+    modelSelectEl.appendChild(option);
+  });
+
+  if (modelIds.includes(previousSelection)) modelSelectEl.value = previousSelection;
+
+  modelListHintEl.textContent = hintText;
+  applyModelCapabilities();
+}
+
+// WHAT THIS DOES: loads the live model list once a key looks long enough
+// to be real; falls back to the hardcoded, clearly-labelled list if the
+// request fails for any reason (bad key, network error, empty response).
+async function loadModelsFromApi() {
+  const apiKey = apiKeyInput.value.trim();
+  if (!apiKey) return;
+
+  modelListHintEl.textContent = 'Loading models\u2026';
+  try {
+    const response = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { 'Authorization': 'Bearer ' + apiKey },
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+
+    const data = await response.json();
+    const chatModelIds = data.data.map((m) => m.id).filter(isChatModel);
+    if (chatModelIds.length === 0) throw new Error('No chat models in the response');
+
+    populateModelDropdown(chatModelIds, chatModelIds.length + ' models loaded');
+  } catch (loadError) {
+    populateModelDropdown(FALLBACK_MODELS, 'Could not load models \u2014 showing a fallback list');
+  }
+}
+
+// Load the model list once the API key looks long enough to be real,
+// 500ms after the person stops typing (or pasting) it.
+let modelLoadDebounceTimer = null;
+apiKeyInput.addEventListener('input', () => {
+  clearTimeout(modelLoadDebounceTimer);
+  modelLoadDebounceTimer = setTimeout(() => {
+    if (apiKeyInput.value.trim().length > 20) loadModelsFromApi();
+  }, 500);
+});
+
+// Apply capability gating to the page's default selection right away,
+// and load the live list immediately if a remembered key was restored.
+applyModelCapabilities();
+if (apiKeyInput.value.trim().length > 20) loadModelsFromApi();
+
 // WHAT THIS DOES: reads every control in the left column into one plain
-// request-body object.
+// request-body object, adding reasoning/web-search parameters only when
+// the selected model actually supports them and the matching toggle is
+// on — so we never send a parameter the model doesn't support.
 function buildRequestBody(stream) {
+  const capability = getCapability(modelSelectEl.value);
+
   const body = {
     model: modelSelectEl.value,
     messages: conversationMessages.slice(),
@@ -1421,6 +1565,21 @@ function buildRequestBody(stream) {
     .filter((s) => s.length > 0)
     .slice(0, 4);
   if (stopSequences.length > 0) body.stop = stopSequences;
+
+  if (reasoningToggle.checked && capability.reasoning !== 'none') {
+    if (capability.reasoningFamily === 'effort') {
+      // "always" models already default to their own effort level; only
+      // an "optional" model needs an explicit effort to turn reasoning on.
+      if (capability.reasoning === 'optional') body.reasoning_effort = 'medium';
+      body.reasoning_format = 'parsed'; // puts the thinking text in its own field
+    }
+    // GPT-OSS models need nothing extra: they reason and report it by
+    // default, which is exactly what we want.
+  }
+
+  if (webSearchToggle.checked && capability.webSearch) {
+    body.tools = [{ type: 'browser_search' }];
+  }
 
   return body;
 }
