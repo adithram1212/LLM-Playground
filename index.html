@@ -784,6 +784,43 @@ input[type="password"] {
   color: var(--text-muted);
   font-size: 13px;
 }
+
+.code-view-intro {
+  margin: 0 0 var(--space-4);
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.code-view-section { margin-bottom: var(--space-4); }
+.code-view-section:last-child { margin-bottom: 0; }
+
+.code-view-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-bottom: none;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.code-view-pre {
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+}
 </style>
 </head>
 <body>
@@ -978,7 +1015,23 @@ Output:</textarea>
       <button class="btn btn-small" id="view-code-close-btn" type="button">Close</button>
     </div>
     <div class="modal-body">
-      Code for the current request will appear here once requests are wired up.
+      <p class="code-view-intro">This reflects every control on the left exactly as it's set right now, including whatever you've typed into the prompt box but haven't sent yet.</p>
+
+      <div class="code-view-section">
+        <div class="code-view-header">
+          <span>curl</span>
+          <button class="btn btn-small" id="copy-curl-btn" type="button">Copy</button>
+        </div>
+        <pre class="code-view-pre" id="curl-snippet"></pre>
+      </div>
+
+      <div class="code-view-section">
+        <div class="code-view-header">
+          <span>Python</span>
+          <button class="btn btn-small" id="copy-python-btn" type="button">Copy</button>
+        </div>
+        <pre class="code-view-pre" id="python-snippet"></pre>
+      </div>
     </div>
   </div>
 </div>
@@ -1019,6 +1072,10 @@ const sendBtn = document.getElementById('send-btn');
 const viewCodeBtn = document.getElementById('view-code-btn');
 const viewCodeOverlay = document.getElementById('view-code-overlay');
 const viewCodeCloseBtn = document.getElementById('view-code-close-btn');
+const curlSnippetEl = document.getElementById('curl-snippet');
+const pythonSnippetEl = document.getElementById('python-snippet');
+const copyCurlBtn = document.getElementById('copy-curl-btn');
+const copyPythonBtn = document.getElementById('copy-python-btn');
 
 const statTtft = document.getElementById('stat-ttft');
 const statTotalTime = document.getElementById('stat-total-time');
@@ -1027,6 +1084,7 @@ const statInputTokens = document.getElementById('stat-input-tokens');
 const statReasoningTokens = document.getElementById('stat-reasoning-tokens');
 const statOutputTokens = document.getElementById('stat-output-tokens');
 const statTotalTokens = document.getElementById('stat-total-tokens');
+const statTokensLeft = document.getElementById('stat-tokens-left');
 const requestJsonView = document.getElementById('request-json-view');
 
 const SESSION_STORAGE_KEY = 'llm-playground-api-key';
@@ -1617,6 +1675,23 @@ function updateTokenUsage(usage) {
   statTotalTokens.textContent = String(usage.total_tokens);
 }
 
+// WHAT THIS DOES: reads the rate-limit headers Groq sends on every
+// response and shows how many tokens-per-minute are left, in amber below
+// 1000. Browsers only expose a small set of response headers to
+// JavaScript by default, so if this one isn't readable here we just show
+// a dash instead of guessing.
+function updateRateLimitFromHeaders(headers) {
+  const remaining = headers.get('x-ratelimit-remaining-tokens');
+  if (remaining === null) {
+    statTokensLeft.textContent = '\u2013';
+    statTokensLeft.classList.remove('amber');
+    return;
+  }
+  const remainingNumber = parseInt(remaining, 10);
+  statTokensLeft.textContent = String(remainingNumber);
+  statTokensLeft.classList.toggle('amber', remainingNumber < 1000);
+}
+
 // WHAT THIS DOES: computes the three Speed panel numbers from timestamps
 // taken around the stream, plus the real completion token count once
 // it's known (tokens/sec is left as a dash if the stream was stopped
@@ -2012,6 +2087,8 @@ async function handleSend() {
       signal: controller.signal,
     });
 
+    updateRateLimitFromHeaders(response.headers);
+
     if (!response.ok) {
       refs.row.remove();
       await handleApiError(response);
@@ -2155,9 +2232,124 @@ resetConversationBtn.addEventListener('click', () => {
 });
 
 // ============================================================================
-// WHAT THIS DOES: opens and closes the "View code" modal.
+// WHAT THIS DOES: builds the request body the same way a real Send click
+// would, but also folds in whatever's currently typed in the prompt box
+// (even though it hasn't been sent yet), so "View code" always reflects
+// exactly what the next click of Send would do.
 // ============================================================================
-viewCodeBtn.addEventListener('click', () => viewCodeOverlay.classList.remove('hidden'));
+function buildPreviewRequestBody() {
+  const body = buildRequestBody(true);
+  const pendingText = promptInput.value.trim();
+  if (pendingText) {
+    body.messages = body.messages.concat([{ role: 'user', content: pendingText }]);
+  }
+  return body;
+}
+
+// WHAT THIS DOES: safely wraps text in single quotes for a shell command
+// line. POSIX shells have no escape character inside single quotes, so a
+// literal "'" has to close the quote, insert an escaped quote, and reopen
+// it — the standard 'it'\''s' trick. Without this, a prompt as ordinary
+// as "don't" or "it's" would break the curl command.
+function shellSingleQuote(str) {
+  return "'" + str.replace(/'/g, "'\\''") + "'";
+}
+
+// WHAT THIS DOES: the curl version of the current request. The key is
+// never the person's real key — only ever the placeholder $GROQ_API_KEY,
+// exactly like the spec asks for.
+function buildCurlSnippet(requestBody) {
+  const json = JSON.stringify(requestBody, null, 2);
+  return [
+    'curl https://api.groq.com/openai/v1/chat/completions \\',
+    '  -H "Content-Type: application/json" \\',
+    '  -H "Authorization: Bearer $GROQ_API_KEY" \\',
+    '  -d ' + shellSingleQuote(json),
+  ].join('\n');
+}
+
+// WHAT THIS DOES: a tiny, good-enough printer that turns a plain JSON
+// value into the equivalent Python literal (True/False/None instead of
+// true/false/null; everything else is already valid Python).
+function pyRepr(value) {
+  if (value === null) return 'None';
+  if (typeof value === 'boolean') return value ? 'True' : 'False';
+  if (typeof value === 'number') return String(value);
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(pyRepr).join(', ') + ']';
+  if (typeof value === 'object') {
+    return '{' + Object.keys(value).map((k) => JSON.stringify(k) + ': ' + pyRepr(value[k])).join(', ') + '}';
+  }
+  return String(value);
+}
+
+// WHAT THIS DOES: the Python version, using the official OpenAI client
+// pointed at Groq's base URL — exactly as the spec asks for. Standard
+// OpenAI-style parameters are passed directly; Groq-specific extensions
+// (stream_options, reasoning_effort, reasoning_format, tools) go through
+// extra_body, since the OpenAI client doesn't know about those by name.
+function buildPythonSnippet(requestBody) {
+  const nativeKeys = ['model', 'messages', 'temperature', 'max_completion_tokens', 'stream', 'stop'];
+  const extraKeys = Object.keys(requestBody).filter((key) => !nativeKeys.includes(key));
+
+  const lines = [
+    'import os',
+    'from openai import OpenAI',
+    '',
+    'client = OpenAI(',
+    '    base_url="https://api.groq.com/openai/v1",',
+    '    api_key=os.environ["GROQ_API_KEY"],',
+    ')',
+    '',
+    'response = client.chat.completions.create(',
+  ];
+
+  nativeKeys.forEach((key) => {
+    if (requestBody[key] !== undefined) lines.push('    ' + key + '=' + pyRepr(requestBody[key]) + ',');
+  });
+
+  if (extraKeys.length > 0) {
+    const extraBody = {};
+    extraKeys.forEach((key) => { extraBody[key] = requestBody[key]; });
+    lines.push('    extra_body=' + pyRepr(extraBody) + ',');
+  }
+
+  lines.push(')', '');
+
+  if (requestBody.stream) {
+    lines.push(
+      'for chunk in response:',
+      '    delta = chunk.choices[0].delta',
+      '    if delta.content:',
+      '        print(delta.content, end="")'
+    );
+  } else {
+    lines.push('print(response.choices[0].message.content)');
+  }
+
+  return lines.join('\n');
+}
+
+function copySnippet(button, text) {
+  navigator.clipboard.writeText(text).then(() => {
+    button.textContent = 'Copied';
+    setTimeout(() => { button.textContent = 'Copy'; }, 1200);
+  });
+}
+
+// ============================================================================
+// WHAT THIS DOES: opens and closes the "View code" modal, building a
+// fresh curl + Python snippet from the current controls every time it
+// opens.
+// ============================================================================
+viewCodeBtn.addEventListener('click', () => {
+  const previewBody = buildPreviewRequestBody();
+  curlSnippetEl.textContent = buildCurlSnippet(previewBody);
+  pythonSnippetEl.textContent = buildPythonSnippet(previewBody);
+  viewCodeOverlay.classList.remove('hidden');
+});
+copyCurlBtn.addEventListener('click', () => copySnippet(copyCurlBtn, curlSnippetEl.textContent));
+copyPythonBtn.addEventListener('click', () => copySnippet(copyPythonBtn, pythonSnippetEl.textContent));
 viewCodeCloseBtn.addEventListener('click', () => viewCodeOverlay.classList.add('hidden'));
 viewCodeOverlay.addEventListener('click', (event) => {
   if (event.target === viewCodeOverlay) viewCodeOverlay.classList.add('hidden');
